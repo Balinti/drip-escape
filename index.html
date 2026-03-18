@@ -1,0 +1,828 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Drip Escape - Free HTML5 Game</title>
+  <meta name="description" content="Play Drip Escape - Tap to steer your caramel drop through a candy canyon. One tap flips momentum. How far can you fall?">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#1a0a00">
+  <!-- Open Graph -->
+  <meta property="og:title" content="Drip Escape - Free HTML5 Game">
+  <meta property="og:description" content="Steer the caramel drop through a candy canyon. Tap to flip momentum. Collect honey beads. Survive.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/drip-escape/">
+  <meta property="og:image" content="https://balinti.github.io/drip-escape/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Drip Escape">
+  <meta name="twitter:description" content="Hyper-casual candy canyon runner. Tap to flip. Survive.">
+  <!-- AdSense -->
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0d0500;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      touch-action: none;
+    }
+    #wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(() => {
+'use strict';
+
+// ── Canvas setup ──────────────────────────────────────────────────────────────
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); if (state !== 'playing') drawStatic(); });
+
+// ── State ────────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score = 0;
+let best  = parseInt(localStorage.getItem('drip_best') || '0');
+let frame = 0;
+let shake = { x: 0, y: 0, dur: 0 };
+
+// ── Drop (player) ────────────────────────────────────────────────────────────
+const DROP = {
+  x: 0, y: 0,
+  vx: 0, vy: 0,
+  dir: 1,          // +1 = right, -1 = left
+  r: 18,           // base radius
+  squish: 1,       // y scale (<1 squish, >1 stretch)
+  trail: [],
+  hue: 32,
+};
+
+// ── Canyon generation ─────────────────────────────────────────────────────────
+const SEG_H = 80;  // px per segment
+let segments = []; // { leftX, rightX, crystals[], bead? }
+let scrollY = 0;   // pixels scrolled upward (increases each frame)
+let speed   = 2.0; // px per frame
+const BASE_W = 200;
+const MIN_W  = 90;
+
+function segWidth(s) { return s.rightX - s.leftX; }
+
+// Mulberry32 seeded PRNG for deterministic canyon
+let seed = Date.now() & 0xffffffff;
+function rand() {
+  seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+  return ((seed >>> 0) / 4294967296);
+}
+function randRange(a, b) { return a + rand() * (b - a); }
+
+function makeSeg(prevSeg, idx) {
+  const progress = idx / 15;  // how far in
+  const narrowness = Math.min(progress, 1);
+  const minWidth = Math.max(MIN_W, BASE_W - narrowness * 110);
+  const width = randRange(minWidth, minWidth + 60);
+
+  let lx, rx;
+  if (!prevSeg) {
+    lx = W / 2 - width / 2;
+    rx = W / 2 + width / 2;
+  } else {
+    const prevMid = (prevSeg.leftX + prevSeg.rightX) / 2;
+    const shift = randRange(-40, 40);
+    const mid = Math.min(Math.max(prevMid + shift, width / 2 + 20), W - width / 2 - 20);
+    lx = mid - width / 2;
+    rx = mid + width / 2;
+  }
+
+  // Sugar crystal obstacles (hardened candy on walls)
+  const crystals = [];
+  if (idx > 5) {
+    const numC = rand() < 0.4 ? 1 : 0;
+    for (let i = 0; i < numC; i++) {
+      const side = rand() < 0.5 ? 'left' : 'right';
+      const depth = randRange(18, 32);
+      crystals.push({ side, depth, yOff: randRange(SEG_H * 0.2, SEG_H * 0.7) });
+    }
+  }
+
+  // Honey bead (collectible)
+  let bead = null;
+  if (idx > 3 && rand() < 0.45) {
+    bead = { x: randRange(lx + 20, rx - 20), yOff: randRange(SEG_H * 0.2, SEG_H * 0.75), collected: false };
+  }
+
+  return { leftX: lx, rightX: rx, crystals, bead, idx };
+}
+
+function initSegments() {
+  segments = [];
+  for (let i = 0; i < Math.ceil(H / SEG_H) + 4; i++) {
+    segments.push(makeSeg(segments[segments.length - 1], i));
+  }
+}
+
+// ── Particles ─────────────────────────────────────────────────────────────────
+let particles = [];
+function spawnParticles(x, y, count, hue, vScale = 1) {
+  for (let i = 0; i < count; i++) {
+    const angle = rand() * Math.PI * 2;
+    const spd = randRange(1, 4) * vScale;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      life: 1, decay: randRange(0.02, 0.05),
+      r: randRange(3, 7),
+      hue: hue + randRange(-15, 15),
+    });
+  }
+}
+
+// ── Combo (honey beads) ────────────────────────────────────────────────────────
+let combo = 0;
+let comboTimer = 0;
+let comboPopups = [];
+
+// ── Game reset ────────────────────────────────────────────────────────────────
+function resetGame() {
+  seed = Date.now() & 0xffffffff;
+  score = 0;
+  frame = 0;
+  speed = 2.0;
+  scrollY = 0;
+  combo = 0;
+  comboTimer = 0;
+  particles = [];
+  comboPopups = [];
+  shake = { x: 0, y: 0, dur: 0 };
+
+  initSegments();
+
+  DROP.x = W / 2;
+  DROP.y = H * 0.25;
+  DROP.vx = 0;
+  DROP.vy = 0;
+  DROP.dir = 1;
+  DROP.squish = 1;
+  DROP.trail = [];
+  DROP.hue = 32;
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+function onTap() {
+  if (state === 'start') {
+    state = 'playing';
+    resetGame();
+    loop();
+    return;
+  }
+  if (state === 'gameover') {
+    state = 'playing';
+    resetGame();
+    return;
+  }
+  if (state === 'playing') {
+    DROP.dir *= -1;
+    DROP.vx = 0; // reset lateral velocity; acceleration takes over in new dir
+    // Squish feedback
+    DROP.squish = 0.65;
+  }
+}
+
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); onTap(); });
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onTap(); }
+});
+
+// ── Helpers ────────────────────────────────────────────────────────────────────
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function getWallsAtY(worldY) {
+  // worldY is in world coords (0 = very top of canyon, increases downward)
+  // segments[0] is at the top (highest worldY shown)
+  // each seg spans [idx*SEG_H .. (idx+1)*SEG_H]
+  const segIdx = Math.floor(worldY / SEG_H);
+  const seg = segments.find(s => s.idx === segIdx);
+  const nextSeg = segments.find(s => s.idx === segIdx + 1);
+  if (!seg) return { lx: 0, rx: W };
+  if (!nextSeg) return { lx: seg.leftX, rx: seg.rightX };
+  const t = (worldY % SEG_H) / SEG_H;
+  return {
+    lx: lerp(seg.leftX, nextSeg.leftX, t),
+    rx: lerp(seg.rightX, nextSeg.rightX, t),
+  };
+}
+
+// World Y of the drop: scrollY + DROP.y  (scrollY grows as we fall)
+function getDropWorldY() { return scrollY + DROP.y; }
+
+// ── Canyon segment world Y to screen Y
+function segWorldToScreen(segIdx) {
+  return segIdx * SEG_H - scrollY;
+}
+
+// ── Physics & update ──────────────────────────────────────────────────────────
+const ACCEL   = 0.55;  // lateral acceleration
+const MAX_VX  = 6.5;
+const GRAVITY = 0.18;
+const MAX_VY  = 8;
+const FRICTION = 0.88;
+
+function update() {
+  frame++;
+  score = Math.floor(frame / 6);
+  speed = 2.0 + frame * 0.0012;
+
+  // Scroll (canyon moves upward = drop falls)
+  scrollY += speed;
+
+  // Lateral physics
+  DROP.vx += DROP.dir * ACCEL;
+  DROP.vx  = Math.max(-MAX_VX, Math.min(MAX_VX, DROP.vx));
+
+  // Gravity (pulls down, but we keep drop vertically centered-ish)
+  DROP.vy += GRAVITY;
+  DROP.vy  = Math.min(DROP.vy, MAX_VY);
+
+  DROP.x += DROP.vx;
+  DROP.y += DROP.vy;
+
+  // Keep drop vertically in upper portion
+  if (DROP.y > H * 0.35) {
+    DROP.y = lerp(DROP.y, H * 0.25, 0.08);
+    DROP.vy *= 0.7;
+  }
+  if (DROP.y < H * 0.12) {
+    DROP.y = H * 0.12;
+    DROP.vy = Math.abs(DROP.vy);
+  }
+
+  // Wall collision
+  const worldY = getDropWorldY();
+  const walls = getWallsAtY(worldY);
+  const r = DROP.r;
+
+  let hitWall = false;
+  if (DROP.x - r < walls.lx) {
+    DROP.x = walls.lx + r;
+    DROP.vx = Math.abs(DROP.vx) * 0.3;
+    DROP.dir = 1;
+    hitWall = true;
+    DROP.squish = 0.7;
+    spawnParticles(DROP.x, DROP.y, 5, DROP.hue, 0.5);
+  }
+  if (DROP.x + r > walls.rx) {
+    DROP.x = walls.rx - r;
+    DROP.vx = -Math.abs(DROP.vx) * 0.3;
+    DROP.dir = -1;
+    hitWall = true;
+    DROP.squish = 0.7;
+    spawnParticles(DROP.x, DROP.y, 5, DROP.hue, 0.5);
+  }
+
+  // Crystal collision
+  const segIdx = Math.floor(worldY / SEG_H);
+  for (const seg of segments) {
+    if (Math.abs(seg.idx - segIdx) > 1) continue;
+    const segScreenTop = segWorldToScreen(seg.idx);
+    for (const c of seg.crystals) {
+      const cx = c.side === 'left' ? seg.leftX + c.depth / 2 : seg.rightX - c.depth / 2;
+      const cy = segScreenTop + c.yOff;
+      const dx = DROP.x - cx;
+      const dy = DROP.y - cy;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < r + c.depth * 0.55) {
+        die();
+        return;
+      }
+    }
+    // Bead collection
+    if (seg.bead && !seg.bead.collected) {
+      const bx = seg.bead.x;
+      const by = segScreenTop + seg.bead.yOff;
+      const dx = DROP.x - bx;
+      const dy = DROP.y - by;
+      if (Math.sqrt(dx * dx + dy * dy) < r + 10) {
+        seg.bead.collected = true;
+        combo++;
+        comboTimer = 120;
+        const mult = Math.min(combo, 5);
+        const pts = mult * 10;
+        score += pts;
+        comboPopups.push({ x: bx, y: by, txt: `×${mult} +${pts}`, life: 1, vy: -1.5 });
+        spawnParticles(bx, by, 10, 45, 1.2); // golden
+      }
+    }
+  }
+
+  // Combo decay
+  if (comboTimer > 0) {
+    comboTimer--;
+    if (comboTimer === 0) combo = 0;
+  }
+
+  // Squish recovery
+  DROP.squish = lerp(DROP.squish, 1.0, 0.12);
+  // Stretch while falling fast
+  if (!hitWall) DROP.squish = lerp(DROP.squish, 1.0 + speed * 0.025, 0.1);
+
+  // Trail
+  DROP.trail.unshift({ x: DROP.x, y: DROP.y, s: DROP.squish });
+  if (DROP.trail.length > 10) DROP.trail.pop();
+
+  // Hue cycle
+  DROP.hue = (DROP.hue + 0.3) % 360;
+
+  // Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.1;
+    p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  // Combo popups
+  for (let i = comboPopups.length - 1; i >= 0; i--) {
+    const cp = comboPopups[i];
+    cp.y += cp.vy; cp.life -= 0.025;
+    if (cp.life <= 0) comboPopups.splice(i, 1);
+  }
+
+  // Shake
+  if (shake.dur > 0) {
+    shake.x = (rand() - 0.5) * 10 * (shake.dur / 20);
+    shake.y = (rand() - 0.5) * 10 * (shake.dur / 20);
+    shake.dur--;
+  } else { shake.x = 0; shake.y = 0; }
+
+  // Recycle segments that scrolled off top; add new ones at bottom
+  recycleSegments();
+}
+
+function recycleSegments() {
+  // Remove segs that are entirely above screen
+  segments = segments.filter(s => segWorldToScreen(s.idx + 1) > -SEG_H);
+  // Add new segs below screen if needed
+  while (true) {
+    const maxIdx = Math.max(...segments.map(s => s.idx));
+    const bottomY = segWorldToScreen(maxIdx + 1);
+    if (bottomY > H + SEG_H * 2) break;
+    segments.push(makeSeg(segments.find(s => s.idx === maxIdx), maxIdx + 1));
+  }
+}
+
+function die() {
+  state = 'gameover';
+  shake.dur = 20;
+  spawnParticles(DROP.x, DROP.y, 30, DROP.hue, 1.5);
+  if (score > best) {
+    best = score;
+    localStorage.setItem('drip_best', best);
+  }
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────
+function drawBackground() {
+  const t = frame * 0.003;
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, `hsl(${20 + Math.sin(t) * 10},60%,6%)`);
+  grad.addColorStop(1, `hsl(${30 + Math.cos(t) * 10},50%,10%)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawCanyon() {
+  // Draw walls for each segment pair
+  for (let i = 0; i < segments.length - 1; i++) {
+    const a = segments[i];
+    const b = segments[i + 1];
+    const ay = segWorldToScreen(a.idx);
+    const by = segWorldToScreen(b.idx);
+
+    // Left wall
+    ctx.beginPath();
+    ctx.moveTo(0, ay);
+    ctx.lineTo(a.leftX, ay);
+    ctx.lineTo(b.leftX, by);
+    ctx.lineTo(0, by);
+    ctx.closePath();
+    const lgL = ctx.createLinearGradient(0, 0, a.leftX, 0);
+    lgL.addColorStop(0, `hsl(${DROP.hue + 180},40%,8%)`);
+    lgL.addColorStop(1, `hsl(${DROP.hue + 180},60%,20%)`);
+    ctx.fillStyle = lgL;
+    ctx.fill();
+
+    // Right wall
+    ctx.beginPath();
+    ctx.moveTo(W, ay);
+    ctx.lineTo(a.rightX, ay);
+    ctx.lineTo(b.rightX, by);
+    ctx.lineTo(W, by);
+    ctx.closePath();
+    const lgR = ctx.createLinearGradient(W, 0, a.rightX, 0);
+    lgR.addColorStop(0, `hsl(${DROP.hue + 180},40%,8%)`);
+    lgR.addColorStop(1, `hsl(${DROP.hue + 180},60%,20%)`);
+    ctx.fillStyle = lgR;
+    ctx.fill();
+
+    // Wall edge glow lines
+    ctx.beginPath();
+    ctx.moveTo(a.leftX, ay);
+    ctx.lineTo(b.leftX, by);
+    ctx.strokeStyle = `hsla(${DROP.hue},80%,60%,0.4)`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(a.rightX, ay);
+    ctx.lineTo(b.rightX, by);
+    ctx.strokeStyle = `hsla(${DROP.hue},80%,60%,0.4)`;
+    ctx.stroke();
+
+    // Sugar crystals
+    for (const c of a.crystals) {
+      const cx = c.side === 'left' ? a.leftX + c.depth * 0.5 : a.rightX - c.depth * 0.5;
+      const cy = ay + c.yOff;
+      drawCrystal(cx, cy, c.depth, c.side);
+    }
+
+    // Honey bead
+    if (a.bead && !a.bead.collected) {
+      const bx = a.bead.x;
+      const by2 = ay + a.bead.yOff;
+      drawBead(bx, by2);
+    }
+  }
+}
+
+function drawCrystal(x, y, size, side) {
+  const points = 6;
+  ctx.save();
+  ctx.translate(x, y);
+  const angle = side === 'left' ? 0 : Math.PI;
+  ctx.rotate(angle);
+  ctx.beginPath();
+  for (let i = 0; i < points; i++) {
+    const a = (i / points) * Math.PI * 2 - Math.PI / 2;
+    const r = i % 2 === 0 ? size * 0.8 : size * 0.4;
+    i === 0 ? ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r) : ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  ctx.closePath();
+  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, size);
+  g.addColorStop(0, `hsla(190,90%,80%,0.95)`);
+  g.addColorStop(0.5, `hsla(200,70%,60%,0.85)`);
+  g.addColorStop(1, `hsla(210,60%,40%,0.7)`);
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  // Glint
+  ctx.beginPath();
+  ctx.arc(-size * 0.15, -size * 0.2, size * 0.12, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBead(x, y) {
+  const t = frame * 0.08;
+  const pulse = 1 + Math.sin(t) * 0.2;
+  const r = 8 * pulse;
+  // Glow
+  const glow = ctx.createRadialGradient(x, y, 0, x, y, r * 2.5);
+  glow.addColorStop(0, 'rgba(255,200,0,0.5)');
+  glow.addColorStop(1, 'rgba(255,200,0,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(x, y, r * 2.5, 0, Math.PI * 2); ctx.fill();
+  // Bead
+  const g = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, 0, x, y, r);
+  g.addColorStop(0, '#fff8a0');
+  g.addColorStop(0.4, '#ffcc00');
+  g.addColorStop(1, '#c8700a');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawDrop() {
+  // Trail
+  for (let i = DROP.trail.length - 1; i >= 0; i--) {
+    const t = DROP.trail[i];
+    const alpha = (1 - i / DROP.trail.length) * 0.35;
+    const r = DROP.r * (1 - i / DROP.trail.length) * 0.8;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(t.x, t.y);
+    ctx.scale(1 / t.s, t.s);
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fillStyle = `hsl(${DROP.hue},90%,60%)`;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Drop body
+  ctx.save();
+  ctx.translate(DROP.x, DROP.y);
+  const sq = DROP.squish;
+  ctx.scale(1 / sq, sq);
+
+  // Teardrop shape (circle + pointy tip upward)
+  const r = DROP.r;
+  const grad = ctx.createRadialGradient(-r * 0.3, -r * 0.3, 0, 0, 0, r);
+  grad.addColorStop(0, `hsl(${DROP.hue},100%,85%)`);
+  grad.addColorStop(0.5, `hsl(${DROP.hue},95%,60%)`);
+  grad.addColorStop(1, `hsl(${DROP.hue + 15},80%,35%)`);
+
+  ctx.beginPath();
+  ctx.arc(0, r * 0.1, r, 0, Math.PI * 2);
+  // Pointy tip at top
+  ctx.moveTo(-r * 0.35, -r * 0.2);
+  ctx.quadraticCurveTo(0, -r * 1.5, r * 0.35, -r * 0.2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Full teardrop path (cleaner)
+  ctx.beginPath();
+  ctx.moveTo(0, -r * 1.4);
+  ctx.bezierCurveTo(r * 0.5, -r * 0.6, r, r * 0.2, 0, r);
+  ctx.bezierCurveTo(-r, r * 0.2, -r * 0.5, -r * 0.6, 0, -r * 1.4);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Glint
+  ctx.beginPath();
+  ctx.arc(-r * 0.25, -r * 0.3, r * 0.18, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = p.life;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2);
+    ctx.fillStyle = `hsl(${p.hue},90%,65%)`;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawHUD() {
+  // Score
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = `bold ${Math.round(W * 0.09)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.shadowColor = `hsl(${DROP.hue},90%,60%)`;
+  ctx.shadowBlur = 12;
+  ctx.fillText(score, W / 2, H * 0.07);
+  ctx.restore();
+
+  // Best
+  ctx.save();
+  ctx.textAlign = 'right';
+  ctx.font = `${Math.round(W * 0.038)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,220,100,0.8)';
+  ctx.fillText(`BEST ${best}`, W - 12, 24);
+  ctx.restore();
+
+  // Combo indicator
+  if (combo > 1) {
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.font = `bold ${Math.round(W * 0.05)}px system-ui`;
+    ctx.fillStyle = `hsl(45,100%,65%)`;
+    ctx.shadowColor = '#ffcc00';
+    ctx.shadowBlur = 10;
+    ctx.fillText(`COMBO ×${Math.min(combo, 5)}`, 12, 24);
+    ctx.restore();
+  }
+
+  // Combo popups
+  for (const cp of comboPopups) {
+    ctx.save();
+    ctx.globalAlpha = cp.life;
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${Math.round(W * 0.045)}px system-ui`;
+    ctx.fillStyle = '#ffe066';
+    ctx.shadowColor = '#ff9900';
+    ctx.shadowBlur = 8;
+    ctx.fillText(cp.txt, cp.x, cp.y);
+    ctx.restore();
+  }
+}
+
+function drawStart() {
+  ctx.save();
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#0d0500');
+  grad.addColorStop(1, '#1a0800');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Animated drip
+  const t = Date.now() * 0.001;
+  const dy = H * 0.30 + Math.sin(t * 1.5) * 12;
+  const hue = (t * 30) % 360;
+  const r = 26;
+  ctx.save();
+  ctx.translate(W / 2, dy);
+  const dg = ctx.createRadialGradient(-r * 0.3, -r * 0.3, 0, 0, 0, r);
+  dg.addColorStop(0, `hsl(${hue},100%,85%)`);
+  dg.addColorStop(0.5, `hsl(${hue},95%,60%)`);
+  dg.addColorStop(1, `hsl(${hue + 15},80%,35%)`);
+  ctx.beginPath();
+  ctx.moveTo(0, -r * 1.4);
+  ctx.bezierCurveTo(r * 0.5, -r * 0.6, r, r * 0.2, 0, r);
+  ctx.bezierCurveTo(-r, r * 0.2, -r * 0.5, -r * 0.6, 0, -r * 1.4);
+  ctx.fillStyle = dg;
+  ctx.fill();
+  ctx.beginPath(); ctx.arc(-r*0.25,-r*0.3,r*0.18,0,Math.PI*2);
+  ctx.fillStyle='rgba(255,255,255,0.75)'; ctx.fill();
+  ctx.restore();
+
+  // Title
+  ctx.textAlign = 'center';
+  const ts = Math.round(W * 0.14);
+  ctx.font = `900 ${ts}px system-ui`;
+  ctx.fillStyle = `hsl(${hue},100%,70%)`;
+  ctx.shadowColor = `hsl(${hue},90%,50%)`;
+  ctx.shadowBlur = 20;
+  ctx.fillText('DRIP', W / 2, H * 0.50);
+  ctx.font = `900 ${Math.round(ts * 0.55)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,200,100,0.9)';
+  ctx.shadowBlur = 10;
+  ctx.fillText('ESCAPE', W / 2, H * 0.59);
+
+  // Tagline
+  ctx.font = `${Math.round(W * 0.038)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('Tap to flip direction', W / 2, H * 0.68);
+  ctx.fillText('Collect honey. Avoid crystals.', W / 2, H * 0.73);
+
+  // Tap prompt (pulse)
+  const pulse = 0.7 + Math.sin(t * 3) * 0.3;
+  ctx.globalAlpha = pulse;
+  ctx.font = `bold ${Math.round(W * 0.055)}px system-ui`;
+  ctx.fillStyle = '#ffcc00';
+  ctx.shadowColor = '#ff8800';
+  ctx.shadowBlur = 12;
+  ctx.fillText('TAP TO START', W / 2, H * 0.86);
+
+  if (best > 0) {
+    ctx.globalAlpha = 0.7;
+    ctx.font = `${Math.round(W * 0.038)}px system-ui`;
+    ctx.fillStyle = 'rgba(255,220,100,0.9)';
+    ctx.shadowBlur = 0;
+    ctx.fillText(`BEST ${best}`, W / 2, H * 0.92);
+  }
+  ctx.restore();
+
+  requestAnimationFrame(drawStatic);
+}
+
+function drawGameOver() {
+  // Dim overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  // Panel
+  const pw = W * 0.78, ph = H * 0.38;
+  const px = (W - pw) / 2, py = (H - ph) / 2;
+  ctx.beginPath();
+  roundRect(ctx, px, py, pw, ph, 20);
+  ctx.fillStyle = 'rgba(20,8,0,0.92)';
+  ctx.fill();
+  ctx.strokeStyle = `hsl(${DROP.hue},70%,50%)`;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.font = `900 ${Math.round(W * 0.10)}px system-ui`;
+  ctx.fillStyle = `hsl(${DROP.hue},90%,65%)`;
+  ctx.shadowColor = `hsl(${DROP.hue},90%,50%)`;
+  ctx.shadowBlur = 15;
+  ctx.fillText('DRIPPED', W / 2, py + ph * 0.3);
+
+  ctx.font = `bold ${Math.round(W * 0.065)}px system-ui`;
+  ctx.fillStyle = '#fff';
+  ctx.shadowBlur = 5;
+  ctx.fillText(score, W / 2, py + ph * 0.54);
+  ctx.font = `${Math.round(W * 0.035)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('SCORE', W / 2, py + ph * 0.63);
+
+  if (score >= best) {
+    ctx.font = `bold ${Math.round(W * 0.042)}px system-ui`;
+    ctx.fillStyle = '#ffcc00';
+    ctx.shadowColor = '#ff8800';
+    ctx.shadowBlur = 8;
+    ctx.fillText('NEW BEST!', W / 2, py + ph * 0.77);
+  } else {
+    ctx.font = `${Math.round(W * 0.035)}px system-ui`;
+    ctx.fillStyle = 'rgba(255,200,80,0.8)';
+    ctx.shadowBlur = 0;
+    ctx.fillText(`BEST  ${best}`, W / 2, py + ph * 0.77);
+  }
+
+  // Tap to retry
+  const t = Date.now() * 0.001;
+  const pulse = 0.7 + Math.sin(t * 3) * 0.3;
+  ctx.globalAlpha = pulse;
+  ctx.font = `bold ${Math.round(W * 0.05)}px system-ui`;
+  ctx.fillStyle = '#ffcc00';
+  ctx.shadowColor = '#ff8800';
+  ctx.shadowBlur = 10;
+  ctx.fillText('TAP TO RETRY', W / 2, py + ph + 44);
+  ctx.restore();
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+}
+
+function drawStatic() {
+  if (state === 'start') drawStart();
+}
+
+// ── Game loop ─────────────────────────────────────────────────────────────────
+let loopRunning = false;
+function loop() {
+  if (loopRunning) return;
+  loopRunning = true;
+
+  function tick() {
+    if (state !== 'playing' && state !== 'gameover') {
+      loopRunning = false;
+      return;
+    }
+
+    if (state === 'playing') update();
+
+    // Clear
+    ctx.save();
+    ctx.translate(shake.x, shake.y);
+
+    drawBackground();
+    drawCanyon();
+    drawParticles();
+    drawDrop();
+    drawHUD();
+
+    if (state === 'gameover') drawGameOver();
+
+    ctx.restore();
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+drawStart();
+
+})();
+</script>
+</body>
+</html>
